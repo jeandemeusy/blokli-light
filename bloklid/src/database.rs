@@ -495,20 +495,93 @@ impl Database {
         Ok(())
     }
 
-    /// Returns up to `limit` block numbers that have logs but no stored header, newest first.
-    pub async fn missing_block_numbers(&self, limit: usize) -> Result<Vec<u64>, DatabaseError> {
-        let limit = to_bigint("limit", limit as u64)?;
+    /// Returns the lowest and highest stored block numbers, or `None` while the table is empty.
+    pub async fn block_bounds(&self) -> Result<Option<(u64, u64)>, DatabaseError> {
+        let (low, high): (Option<i64>, Option<i64>) = sqlx::query_as("SELECT min(number), max(number) FROM block")
+            .fetch_one(&self.pool)
+            .await?;
+        match (low, high) {
+            (Some(low), Some(high)) => Ok(Some((
+                from_bigint("block_number", low)?,
+                from_bigint("block_number", high)?,
+            ))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Returns up to `limit` distinct log block numbers below `bound`, newest first.
+    pub async fn log_blocks_below(&self, bound: u64, limit: usize) -> Result<Vec<u64>, DatabaseError> {
         let numbers: Vec<i64> = sqlx::query_scalar(
-            "SELECT DISTINCT log.block_number FROM log LEFT JOIN block ON block.number = log.block_number WHERE \
-             block.number IS NULL ORDER BY log.block_number DESC LIMIT $1",
+            "SELECT DISTINCT block_number FROM log WHERE block_number < $1 ORDER BY block_number DESC LIMIT $2",
         )
-        .bind(limit)
+        .bind(to_bigint("bound", bound)?)
+        .bind(to_bigint("limit", limit as u64)?)
         .fetch_all(&self.pool)
         .await?;
         numbers
             .into_iter()
             .map(|number| from_bigint("block_number", number))
             .collect()
+    }
+
+    /// Returns up to `limit` distinct log block numbers above `bound`, oldest first.
+    pub async fn log_blocks_above(&self, bound: u64, limit: usize) -> Result<Vec<u64>, DatabaseError> {
+        let numbers: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT block_number FROM log WHERE block_number > $1 ORDER BY block_number ASC LIMIT $2",
+        )
+        .bind(to_bigint("bound", bound)?)
+        .bind(to_bigint("limit", limit as u64)?)
+        .fetch_all(&self.pool)
+        .await?;
+        numbers
+            .into_iter()
+            .map(|number| from_bigint("block_number", number))
+            .collect()
+    }
+
+    /// Returns up to `limit` log block numbers that have no stored header, newest first.
+    ///
+    /// This scans the whole log table, so it is a periodic safety net and not the fill path.
+    pub async fn missing_block_numbers(&self, limit: usize) -> Result<Vec<u64>, DatabaseError> {
+        let numbers: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT log.block_number FROM log LEFT JOIN block ON block.number = log.block_number WHERE \
+             block.number IS NULL ORDER BY log.block_number DESC LIMIT $1",
+        )
+        .bind(to_bigint("limit", limit as u64)?)
+        .fetch_all(&self.pool)
+        .await?;
+        numbers
+            .into_iter()
+            .map(|number| from_bigint("block_number", number))
+            .collect()
+    }
+
+    /// Replaces the hash and timestamp of stored blocks whose hash changed in a reorganisation.
+    ///
+    /// Unlike `store_blocks` this never adds rows, so it cannot create gaps in the filled range.
+    pub async fn refresh_blocks(&self, headers: &[BlockHeader]) -> Result<u64, DatabaseError> {
+        if headers.is_empty() {
+            return Ok(0);
+        }
+        let mut numbers = Vec::with_capacity(headers.len());
+        let mut hashes = Vec::with_capacity(headers.len());
+        let mut timestamps = Vec::with_capacity(headers.len());
+        for header in headers {
+            numbers.push(to_bigint("block_number", header.number)?);
+            hashes.push(header.hash.to_vec());
+            timestamps.push(to_bigint("block_timestamp", header.timestamp)?);
+        }
+        let result = sqlx::query(
+            "UPDATE block SET hash = u.hash, timestamp = to_timestamp(u.timestamp) FROM UNNEST($1::bigint[], \
+             $2::bytea[], $3::bigint[]) AS u(number, hash, timestamp) WHERE block.number = u.number AND block.hash <> \
+             u.hash",
+        )
+        .bind(numbers)
+        .bind(hashes)
+        .bind(timestamps)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     /// Stores block headers idempotently, replacing a block whose hash changed in a reorganisation.

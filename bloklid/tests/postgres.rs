@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use blokli_light::{
     database::{BlockHeader, Database, NewSource, RawLog, SourceKind},
-    indexer::{IndexerConfig, fill_block_headers, run_once},
+    indexer::{BlockHeaderFiller, IndexerConfig, run_once},
     rpc::RpcClient,
 };
 use mockito::Matcher;
@@ -173,7 +173,7 @@ async fn indexer_resumes_with_finality_and_reconciles_reorgs() -> anyhow::Result
     let database = Database::connect(&database_url).await?;
     database.migrate().await?;
     let admin = PgPoolOptions::new().connect(&database_url).await?;
-    for table in ["log_topic_info", "log", "source"] {
+    for table in ["log_topic_info", "log", "source", "block"] {
         let statement = format!("TRUNCATE TABLE {table} RESTART IDENTITY CASCADE");
         sqlx::query(sqlx::AssertSqlSafe(statement)).execute(&admin).await?;
     }
@@ -306,17 +306,18 @@ async fn indexer_resumes_with_finality_and_reconciles_reorgs() -> anyhow::Result
         .fetch_one(&admin)
         .await?;
     assert_eq!(removed, 2);
-    let stored_blocks: i64 = sqlx::query_scalar("SELECT count(*) FROM block WHERE extract(epoch FROM timestamp) = 100")
+    // Reconciliation only refreshes existing rows, so it never creates gaps in the filled range.
+    let stored_blocks: i64 = sqlx::query_scalar("SELECT count(*) FROM block")
         .fetch_one(&admin)
         .await?;
-    assert_eq!(stored_blocks, 5);
+    assert_eq!(stored_blocks, 0);
 
     Ok(())
 }
 
 #[tokio::test]
 #[ignore = "requires BLOKLI_LIGHT_TEST_DATABASE_URL; run `just test-postgres`"]
-async fn block_headers_are_filled_newest_first_and_replaced_on_reorg() -> anyhow::Result<()> {
+async fn block_headers_fill_forwards_then_backwards_and_survive_restarts() -> anyhow::Result<()> {
     let database_url = test_database_url().ok_or_else(|| anyhow::anyhow!("test database URL is missing"))?;
     let database = Database::connect(&database_url).await?;
     database.migrate().await?;
@@ -325,63 +326,102 @@ async fn block_headers_are_filled_newest_first_and_replaced_on_reorg() -> anyhow
         let statement = format!("TRUNCATE TABLE {table} RESTART IDENTITY CASCADE");
         sqlx::query(sqlx::AssertSqlSafe(statement)).execute(&admin).await?;
     }
-    let mut logs = Vec::new();
-    for block_number in [10, 20, 20, 30] {
+    let mut next_log_index = 0;
+    for block_number in [10, 20, 20, 30, 40] {
         let mut log = sample_log([1; 32]);
         log.block_number = block_number;
-        log.log_index = logs.len() as u64;
-        logs.push(log);
+        log.log_index = next_log_index;
+        next_log_index += 1;
+        database.store_logs(&[log]).await?;
     }
-    database.store_logs(&logs).await?;
 
-    // Three distinct blocks have logs, listed newest first and limited.
-    assert_eq!(database.missing_block_numbers(10).await?, vec![30, 20, 10]);
-    assert_eq!(database.missing_block_numbers(2).await?, vec![30, 20]);
-
+    // Answers every batch request with hash [1; 32] and a timestamp of ten seconds per block.
     let mut server = mockito::Server::new_async().await;
-    let batch = server
+    server
         .mock("POST", "/")
         .with_status(200)
-        .with_body(format!(
-            r#"[{{"jsonrpc":"2.0","id":1,"result":{{"hash":"0x{h}","timestamp":"0x3e8"}}}},{{"jsonrpc":"2.0","id":2,"result":{{"hash":"0x{h}","timestamp":"0x7d0"}}}}]"#,
-            h = hex::encode([1; 32])
-        ))
+        .with_body_from_request(|request| {
+            let body: serde_json::Value = serde_json::from_slice(request.body().expect("request body")).expect("json");
+            let responses = body
+                .as_array()
+                .expect("batch request")
+                .iter()
+                .map(|call| {
+                    let number = u64::from_str_radix(
+                        call["params"][0].as_str().expect("quantity").trim_start_matches("0x"),
+                        16,
+                    )
+                    .expect("hex quantity");
+                    json!({"jsonrpc": "2.0", "id": call["id"], "result": {
+                        "hash": format!("0x{}", hex::encode([1; 32])),
+                        "timestamp": format!("0x{:x}", number * 10),
+                    }})
+                })
+                .collect::<Vec<_>>();
+            serde_json::to_vec(&responses).expect("response")
+        })
         .create_async()
         .await;
     let rpc = RpcClient::new(&server.url())?;
-    assert_eq!(fill_block_headers(&database, &rpc, 2).await?, 2);
-    batch.assert_async().await;
-    assert_eq!(database.missing_block_numbers(10).await?, vec![10]);
-
     let timestamp = |number: i64| {
         let admin = admin.clone();
         async move {
             sqlx::query_scalar::<_, i64>("SELECT extract(epoch FROM timestamp)::bigint FROM block WHERE number = $1")
                 .bind(number)
-                .fetch_one(&admin)
+                .fetch_optional(&admin)
                 .await
         }
     };
-    assert_eq!(timestamp(30).await?, 1000);
-    assert_eq!(timestamp(20).await?, 2000);
 
-    // Re-storing the same hash keeps the row; a new hash replaces hash and timestamp.
-    database
-        .store_blocks(&[BlockHeader {
-            number: 30,
-            hash: [1; 32],
-            timestamp: 5,
-        }])
-        .await?;
-    assert_eq!(timestamp(30).await?, 1000);
-    database
-        .store_blocks(&[BlockHeader {
-            number: 30,
-            hash: [9; 32],
-            timestamp: 5,
-        }])
-        .await?;
-    assert_eq!(timestamp(30).await?, 5);
+    // An empty table starts with the newest blocks. A batch of two covers blocks 40 and 30.
+    let mut filler = BlockHeaderFiller::seed(&database).await?;
+    assert_eq!(filler.fill_once(&database, &rpc, 2).await?, 2);
+    assert_eq!(database.block_bounds().await?, Some((30, 40)));
+    assert_eq!(timestamp(40).await?, Some(400));
+
+    // A restart resumes from the stored range and goes on below it.
+    let mut filler = BlockHeaderFiller::seed(&database).await?;
+    assert_eq!(filler.fill_once(&database, &rpc, 2).await?, 2);
+    assert_eq!(database.block_bounds().await?, Some((10, 40)));
+    assert_eq!(database.log_blocks_below(10, 10).await?, Vec::<u64>::new());
+
+    // New logs above the range are filled before any history.
+    let mut late = sample_log([1; 32]);
+    late.block_number = 50;
+    late.log_index = next_log_index;
+    database.store_logs(&[late]).await?;
+    assert_eq!(filler.fill_once(&database, &rpc, 2).await?, 1);
+    assert_eq!(timestamp(50).await?, Some(500));
+
+    // A log that a backfill inserts inside the filled range is caught by the sweep.
+    let mut hole = sample_log([1; 32]);
+    hole.block_number = 25;
+    hole.log_index = next_log_index + 1;
+    database.store_logs(&[hole]).await?;
+    assert_eq!(timestamp(25).await?, None);
+    assert_eq!(filler.fill_once(&database, &rpc, 2).await?, 1);
+    assert_eq!(timestamp(25).await?, Some(250));
+    assert_eq!(filler.fill_once(&database, &rpc, 2).await?, 0);
+
+    // Reconciliation refreshes a stored block whose hash changed, and adds no rows.
+    let replacement = BlockHeader {
+        number: 50,
+        hash: [9; 32],
+        timestamp: 5,
+    };
+    assert_eq!(database.refresh_blocks(&[replacement]).await?, 1);
+    assert_eq!(timestamp(50).await?, Some(5));
+    assert_eq!(
+        database
+            .refresh_blocks(&[BlockHeader {
+                number: 60,
+                hash: [9; 32],
+                timestamp: 6
+            }])
+            .await?,
+        0
+    );
+    assert_eq!(timestamp(60).await?, None);
 
     Ok(())
 }

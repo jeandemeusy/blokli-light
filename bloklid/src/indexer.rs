@@ -69,11 +69,93 @@ async fn follow(database: &Database, rpc: &RpcClient, config: IndexerConfig) -> 
     }
 }
 
-/// Stores headers for every block that has logs but no header, until none are missing.
+/// Interval between full anti-join sweeps for blocks that were filled out of order.
+const BLOCK_SWEEP_INTERVAL: Duration = Duration::from_secs(900);
+
+/// Cursor-based filler for the `block` table.
+///
+/// Invariant: every block that has logs and lies between the stored minimum and maximum has a row.
+/// New logs above the maximum are filled oldest first, then history below the minimum is filled
+/// newest first, so each batch costs the same however far the backfill has progressed. Logs that a
+/// newly added source inserts inside the filled range are caught by a periodic full sweep.
+#[derive(Debug)]
+pub struct BlockHeaderFiller {
+    range: Option<(u64, u64)>,
+    last_sweep: Option<Instant>,
+}
+
+impl BlockHeaderFiller {
+    /// Resumes from the stored block range, so a restart continues where the backfill stopped.
+    pub async fn seed(database: &Database) -> Result<Self, IndexerError> {
+        Ok(Self {
+            range: database.block_bounds().await?,
+            last_sweep: None,
+        })
+    }
+
+    /// Fetches and stores one batch of missing headers. Returns how many were stored.
+    pub async fn fill_once(
+        &mut self,
+        database: &Database,
+        rpc: &RpcClient,
+        batch_size: usize,
+    ) -> Result<usize, IndexerError> {
+        let Some((low, high)) = self.range else {
+            let numbers = database.log_blocks_below(i64::MAX as u64, batch_size).await?;
+            return Ok(self
+                .store(database, rpc, &numbers)
+                .await?
+                .map_or(0, |(count, low, high)| {
+                    self.range = Some((low, high));
+                    count
+                }));
+        };
+
+        let above = database.log_blocks_above(high, batch_size).await?;
+        if let Some((count, _, new_high)) = self.store(database, rpc, &above).await? {
+            self.range = Some((low, new_high));
+            return Ok(count);
+        }
+        let below = database.log_blocks_below(low, batch_size).await?;
+        if let Some((count, new_low, _)) = self.store(database, rpc, &below).await? {
+            self.range = Some((new_low, high));
+            return Ok(count);
+        }
+
+        if self
+            .last_sweep
+            .is_none_or(|swept| swept.elapsed() >= BLOCK_SWEEP_INTERVAL)
+        {
+            let missing = database.missing_block_numbers(batch_size).await?;
+            if let Some((count, ..)) = self.store(database, rpc, &missing).await? {
+                return Ok(count);
+            }
+            self.last_sweep = Some(Instant::now());
+        }
+        Ok(0)
+    }
+
+    async fn store(
+        &self,
+        database: &Database,
+        rpc: &RpcClient,
+        numbers: &[u64],
+    ) -> Result<Option<(usize, u64, u64)>, IndexerError> {
+        let (Some(&low), Some(&high)) = (numbers.iter().min(), numbers.iter().max()) else {
+            return Ok(None);
+        };
+        let headers = rpc.block_headers(numbers).await?;
+        database.store_blocks(&headers).await?;
+        Ok(Some((headers.len(), low, high)))
+    }
+}
+
+/// Keeps the `block` table filled until the process is stopped.
 async fn run_block_timestamps(database: &Database, rpc: &RpcClient, config: IndexerConfig) -> Result<(), IndexerError> {
+    let mut filler = BlockHeaderFiller::seed(database).await?;
     let mut rpc_failures = 0_u32;
     loop {
-        match fill_block_headers(database, rpc, BLOCK_HEADER_BATCH_SIZE).await {
+        match filler.fill_once(database, rpc, BLOCK_HEADER_BATCH_SIZE).await {
             Ok(0) => {
                 rpc_failures = 0;
                 sleep(config.poll_interval).await;
@@ -88,21 +170,6 @@ async fn run_block_timestamps(database: &Database, rpc: &RpcClient, config: Inde
             Err(error) => return Err(error),
         }
     }
-}
-
-/// Fetches and stores one batch of missing block headers, newest first. Returns how many were stored.
-pub async fn fill_block_headers(
-    database: &Database,
-    rpc: &RpcClient,
-    batch_size: usize,
-) -> Result<usize, IndexerError> {
-    let missing = database.missing_block_numbers(batch_size).await?;
-    if missing.is_empty() {
-        return Ok(0);
-    }
-    let headers = rpc.block_headers(&missing).await?;
-    database.store_blocks(&headers).await?;
-    Ok(headers.len())
 }
 
 /// Advances every enabled source to the current finalised head once.
@@ -134,7 +201,7 @@ pub async fn run_once(database: &Database, rpc: &RpcClient, config: IndexerConfi
         }
         canonical_headers.push(header);
     }
-    database.store_blocks(&canonical_headers).await?;
+    database.refresh_blocks(&canonical_headers).await?;
     let builtin_names = sources
         .iter()
         .filter(|source| source.enabled && source.kind == SourceKind::Builtin)
