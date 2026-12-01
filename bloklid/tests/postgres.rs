@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use blokli_light::{
-    database::{Database, NewSource, RawLog, SourceKind},
-    indexer::{IndexerConfig, run_once},
+    database::{BlockHeader, Database, NewSource, RawLog, SourceKind},
+    indexer::{IndexerConfig, fill_block_headers, run_once},
     rpc::RpcClient,
 };
 use mockito::Matcher;
@@ -35,7 +35,7 @@ async fn postgres_storage_origin_and_reader_contract() -> anyhow::Result<()> {
     let database = Database::connect(&database_url).await?;
     database.migrate().await?;
     let admin = PgPoolOptions::new().connect(&database_url).await?;
-    for table in ["log_topic_info", "log", "source"] {
+    for table in ["log_topic_info", "log", "source", "block"] {
         let statement = format!("TRUNCATE TABLE {table} RESTART IDENTITY CASCADE");
         sqlx::query(sqlx::AssertSqlSafe(statement)).execute(&admin).await?;
     }
@@ -228,7 +228,7 @@ async fn indexer_resumes_with_finality_and_reconciles_reorgs() -> anyhow::Result
         .match_body(Matcher::PartialJson(json!({"method": "eth_getBlockByNumber"})))
         .with_status(200)
         .with_body(format!(
-            r#"{{"jsonrpc":"2.0","id":1,"result":{{"hash":"{block_hash}"}}}}"#
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"hash":"{block_hash}","timestamp":"0x64"}}}}"#
         ))
         .expect(5)
         .create_async()
@@ -306,6 +306,82 @@ async fn indexer_resumes_with_finality_and_reconciles_reorgs() -> anyhow::Result
         .fetch_one(&admin)
         .await?;
     assert_eq!(removed, 2);
+    let stored_blocks: i64 = sqlx::query_scalar("SELECT count(*) FROM block WHERE extract(epoch FROM timestamp) = 100")
+        .fetch_one(&admin)
+        .await?;
+    assert_eq!(stored_blocks, 5);
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires BLOKLI_LIGHT_TEST_DATABASE_URL; run `just test-postgres`"]
+async fn block_headers_are_filled_newest_first_and_replaced_on_reorg() -> anyhow::Result<()> {
+    let database_url = test_database_url().ok_or_else(|| anyhow::anyhow!("test database URL is missing"))?;
+    let database = Database::connect(&database_url).await?;
+    database.migrate().await?;
+    let admin = PgPoolOptions::new().connect(&database_url).await?;
+    for table in ["log_topic_info", "log", "source", "block"] {
+        let statement = format!("TRUNCATE TABLE {table} RESTART IDENTITY CASCADE");
+        sqlx::query(sqlx::AssertSqlSafe(statement)).execute(&admin).await?;
+    }
+    let mut logs = Vec::new();
+    for block_number in [10, 20, 20, 30] {
+        let mut log = sample_log([1; 32]);
+        log.block_number = block_number;
+        log.log_index = logs.len() as u64;
+        logs.push(log);
+    }
+    database.store_logs(&logs).await?;
+
+    // Three distinct blocks have logs, listed newest first and limited.
+    assert_eq!(database.missing_block_numbers(10).await?, vec![30, 20, 10]);
+    assert_eq!(database.missing_block_numbers(2).await?, vec![30, 20]);
+
+    let mut server = mockito::Server::new_async().await;
+    let batch = server
+        .mock("POST", "/")
+        .with_status(200)
+        .with_body(format!(
+            r#"[{{"jsonrpc":"2.0","id":1,"result":{{"hash":"0x{h}","timestamp":"0x3e8"}}}},{{"jsonrpc":"2.0","id":2,"result":{{"hash":"0x{h}","timestamp":"0x7d0"}}}}]"#,
+            h = hex::encode([1; 32])
+        ))
+        .create_async()
+        .await;
+    let rpc = RpcClient::new(&server.url())?;
+    assert_eq!(fill_block_headers(&database, &rpc, 2).await?, 2);
+    batch.assert_async().await;
+    assert_eq!(database.missing_block_numbers(10).await?, vec![10]);
+
+    let timestamp = |number: i64| {
+        let admin = admin.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT extract(epoch FROM timestamp)::bigint FROM block WHERE number = $1")
+                .bind(number)
+                .fetch_one(&admin)
+                .await
+        }
+    };
+    assert_eq!(timestamp(30).await?, 1000);
+    assert_eq!(timestamp(20).await?, 2000);
+
+    // Re-storing the same hash keeps the row; a new hash replaces hash and timestamp.
+    database
+        .store_blocks(&[BlockHeader {
+            number: 30,
+            hash: [1; 32],
+            timestamp: 5,
+        }])
+        .await?;
+    assert_eq!(timestamp(30).await?, 1000);
+    database
+        .store_blocks(&[BlockHeader {
+            number: 30,
+            hash: [9; 32],
+            timestamp: 5,
+        }])
+        .await?;
+    assert_eq!(timestamp(30).await?, 5);
 
     Ok(())
 }

@@ -12,6 +12,10 @@ The `log`, `chain_info`, and `log_topic_info` tables retain Blokli's Arrakis-com
 dynamic contracts independently, and `indexer_status` exposes per-source lag. Logs are byte-exact: topics are concatenated 32-byte words and
 event data is stored without decoding.
 
+The `block` table holds `number`, `hash` and `timestamp` for every block that has logs. It is filled in the background after the logs are
+stored, so a log can briefly have no row yet: join with `LEFT JOIN block ON block.number = log.block_number` when that matters. Missing
+headers are fetched newest first in JSON-RPC batches, and a reorganised block's row is replaced.
+
 Each deployment supplies its EIP-155 chain ID, HOPR deployment label, addresses, deployment blocks, and optional event signatures in its
 configuration. The label is persisted in `chain_info.network` so Arrakis can continue identifying the HOPR network from the database. Run a
 separate deployment and database for each HOPR network.

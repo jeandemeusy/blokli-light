@@ -33,11 +33,24 @@ pub struct IndexerConfig {
     pub backfill_concurrency: usize,
 }
 
-/// Runs the follower indefinitely until the process is stopped.
+/// Number of block headers requested in one JSON-RPC batch.
+const BLOCK_HEADER_BATCH_SIZE: usize = 50;
+
+/// Runs the follower and the block-timestamp filler indefinitely until the process is stopped.
+///
+/// The filler runs beside the follower so that log ingestion never waits for header requests.
 pub async fn run(database: &Database, rpc: &RpcClient, config: IndexerConfig) -> Result<(), IndexerError> {
     if config.poll_interval.is_zero() || config.source_poll_interval.is_zero() {
         return Err(IndexerError::ZeroPollInterval);
     }
+    tokio::try_join!(
+        follow(database, rpc, config),
+        run_block_timestamps(database, rpc, config)
+    )?;
+    Ok(())
+}
+
+async fn follow(database: &Database, rpc: &RpcClient, config: IndexerConfig) -> Result<(), IndexerError> {
     let mut rpc_failures = 0_u32;
     loop {
         match run_once(database, rpc, config).await {
@@ -54,6 +67,42 @@ pub async fn run(database: &Database, rpc: &RpcClient, config: IndexerConfig) ->
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Stores headers for every block that has logs but no header, until none are missing.
+async fn run_block_timestamps(database: &Database, rpc: &RpcClient, config: IndexerConfig) -> Result<(), IndexerError> {
+    let mut rpc_failures = 0_u32;
+    loop {
+        match fill_block_headers(database, rpc, BLOCK_HEADER_BATCH_SIZE).await {
+            Ok(0) => {
+                rpc_failures = 0;
+                sleep(config.poll_interval).await;
+            }
+            Ok(_) => rpc_failures = 0,
+            Err(IndexerError::Rpc(error)) if rpc_failures < 5 => {
+                rpc_failures += 1;
+                let delay = Duration::from_secs(2_u64.saturating_pow(rpc_failures));
+                tracing::warn!(%error, rpc_failures, ?delay, "block header fetch failed; retrying");
+                sleep(delay).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Fetches and stores one batch of missing block headers, newest first. Returns how many were stored.
+pub async fn fill_block_headers(
+    database: &Database,
+    rpc: &RpcClient,
+    batch_size: usize,
+) -> Result<usize, IndexerError> {
+    let missing = database.missing_block_numbers(batch_size).await?;
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    let headers = rpc.block_headers(&missing).await?;
+    database.store_blocks(&headers).await?;
+    Ok(headers.len())
 }
 
 /// Advances every enabled source to the current finalised head once.
@@ -74,15 +123,18 @@ pub async fn run_once(database: &Database, rpc: &RpcClient, config: IndexerConfi
     database.ensure_logs_origin().await?;
 
     let reconciliation_start = finalised_head.saturating_sub(config.confirmations.saturating_mul(2));
+    let mut canonical_headers = Vec::new();
     for block_number in reconciliation_start..=finalised_head {
-        let canonical_hash = rpc.block_hash(block_number).await?;
+        let header = rpc.block_header(block_number).await?;
         let removed = database
-            .mark_noncanonical_logs_removed(block_number, &canonical_hash)
+            .mark_noncanonical_logs_removed(block_number, &header.hash)
             .await?;
         if removed > 0 {
             tracing::warn!(block_number, removed, "marked logs from replaced block hash as removed");
         }
+        canonical_headers.push(header);
     }
+    database.store_blocks(&canonical_headers).await?;
     let builtin_names = sources
         .iter()
         .filter(|source| source.enabled && source.kind == SourceKind::Builtin)

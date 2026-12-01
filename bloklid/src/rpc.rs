@@ -15,7 +15,11 @@ use thiserror::Error;
 use tokio::{sync::Mutex, time::sleep};
 use url::Url;
 
-use crate::{database::RawLog, source::format_address, telemetry};
+use crate::{
+    database::{BlockHeader, RawLog},
+    source::format_address,
+    telemetry,
+};
 
 /// Filter sent to `eth_getLogs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,13 +102,73 @@ impl RpcClient {
         parse_quantity(&chain_id)
     }
 
-    /// Returns the canonical hash for a block number.
-    pub async fn block_hash(&self, block_number: u64) -> Result<[u8; 32], RpcError> {
+    /// Returns the canonical header for a block number.
+    pub async fn block_header(&self, block_number: u64) -> Result<BlockHeader, RpcError> {
         let block: Option<RpcBlock> = self
             .call("eth_getBlockByNumber", json!([format_quantity(block_number), false]))
             .await?;
-        let block = block.ok_or(RpcError::BlockNotFound(block_number))?;
-        parse_fixed_hex(&block.hash)
+        block
+            .ok_or(RpcError::BlockNotFound(block_number))?
+            .into_header(block_number)
+    }
+
+    /// Returns the canonical headers for several block numbers using one JSON-RPC batch request.
+    ///
+    /// A batch counts once against the request-rate limit, which is what makes timestamp backfills
+    /// affordable on providers that throttle per request.
+    pub async fn block_headers(&self, block_numbers: &[u64]) -> Result<Vec<BlockHeader>, RpcError> {
+        if block_numbers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let result = async {
+            self.wait_for_rate_limit().await;
+            let first_id = self
+                .next_request_id
+                .fetch_add(block_numbers.len() as u64, Ordering::Relaxed);
+            let requests = block_numbers
+                .iter()
+                .enumerate()
+                .map(|(offset, number)| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": first_id + offset as u64,
+                        "method": "eth_getBlockByNumber",
+                        "params": [format_quantity(*number), false],
+                    })
+                })
+                .collect::<Vec<_>>();
+            let responses = self
+                .client
+                .post(self.url.clone())
+                .json(&requests)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Vec<RpcBatchResponse>>()
+                .await?;
+
+            // Providers may answer a batch in any order, so match by request id.
+            let mut headers = Vec::with_capacity(block_numbers.len());
+            for (offset, number) in block_numbers.iter().enumerate() {
+                let id = first_id + offset as u64;
+                let response = responses
+                    .iter()
+                    .find(|response| response.id == id)
+                    .ok_or(RpcError::MissingResult)?;
+                if let Some(error) = &response.error {
+                    return Err(RpcError::Response {
+                        code: error.code,
+                        message: error.message.clone(),
+                    });
+                }
+                let block = response.result.as_ref().ok_or(RpcError::BlockNotFound(*number))?;
+                headers.push(block.clone().into_header(*number)?);
+            }
+            Ok(headers)
+        }
+        .await;
+        telemetry::record_rpc_request("eth_getBlockByNumber", result.is_ok());
+        result
     }
 
     /// Returns whether an address has contract code at the current chain head.
@@ -210,6 +274,13 @@ struct RpcResponse<T> {
 }
 
 #[derive(Debug, Deserialize)]
+struct RpcBatchResponse {
+    id: u64,
+    result: Option<RpcBlock>,
+    error: Option<RpcResponseError>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RpcResponseError {
     code: i64,
     message: String,
@@ -230,9 +301,20 @@ struct RpcLog {
     removed: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct RpcBlock {
     hash: String,
+    timestamp: String,
+}
+
+impl RpcBlock {
+    fn into_header(self, number: u64) -> Result<BlockHeader, RpcError> {
+        Ok(BlockHeader {
+            number,
+            hash: parse_fixed_hex(&self.hash)?,
+            timestamp: parse_quantity(&self.timestamp)?,
+        })
+    }
 }
 
 impl TryFrom<RpcLog> for RawLog {

@@ -5,6 +5,17 @@ use thiserror::Error;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
+/// The header fields of a block that consumers need to date a log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockHeader {
+    /// Block number.
+    pub number: u64,
+    /// Canonical block hash.
+    pub hash: [u8; 32],
+    /// Block time in seconds since the Unix epoch.
+    pub timestamp: u64,
+}
+
 /// A raw Ethereum log in the byte-exact layout persisted by blokli-light.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawLog {
@@ -481,6 +492,48 @@ impl Database {
             .await?;
         }
         transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Returns up to `limit` block numbers that have logs but no stored header, newest first.
+    pub async fn missing_block_numbers(&self, limit: usize) -> Result<Vec<u64>, DatabaseError> {
+        let limit = to_bigint("limit", limit as u64)?;
+        let numbers: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT log.block_number FROM log LEFT JOIN block ON block.number = log.block_number WHERE \
+             block.number IS NULL ORDER BY log.block_number DESC LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        numbers
+            .into_iter()
+            .map(|number| from_bigint("block_number", number))
+            .collect()
+    }
+
+    /// Stores block headers idempotently, replacing a block whose hash changed in a reorganisation.
+    pub async fn store_blocks(&self, headers: &[BlockHeader]) -> Result<(), DatabaseError> {
+        if headers.is_empty() {
+            return Ok(());
+        }
+        let mut numbers = Vec::with_capacity(headers.len());
+        let mut hashes = Vec::with_capacity(headers.len());
+        let mut timestamps = Vec::with_capacity(headers.len());
+        for header in headers {
+            numbers.push(to_bigint("block_number", header.number)?);
+            hashes.push(header.hash.to_vec());
+            timestamps.push(to_bigint("block_timestamp", header.timestamp)?);
+        }
+        sqlx::query(
+            "INSERT INTO block (number, hash, timestamp) SELECT u.number, u.hash, to_timestamp(u.timestamp) FROM \
+             UNNEST($1::bigint[], $2::bytea[], $3::bigint[]) AS u(number, hash, timestamp) ON CONFLICT (number) DO \
+             UPDATE SET hash = EXCLUDED.hash, timestamp = EXCLUDED.timestamp WHERE block.hash <> EXCLUDED.hash",
+        )
+        .bind(numbers)
+        .bind(hashes)
+        .bind(timestamps)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

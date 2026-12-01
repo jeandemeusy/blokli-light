@@ -34,6 +34,11 @@ erDiagram
         bytea data
         boolean removed
     }
+    block {
+        bigint number PK
+        bytea hash
+        timestamptz timestamp
+    }
     log_topic_info {
         bigint id PK
         bytea address
@@ -41,4 +46,5 @@ erDiagram
     }
 
     source ||--o{ log : "matches by address"
+    block ||--o{ log : "dates by block_number"
     source ||--o{ log_topic_info : "guards address and topic0"
