@@ -425,3 +425,20 @@ async fn block_headers_fill_forwards_then_backwards_and_survive_restarts() -> an
 
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires BLOKLI_LIGHT_TEST_DATABASE_URL; run `just test-postgres`"]
+async fn migrations_create_the_topic0_chain_order_index() -> anyhow::Result<()> {
+    let database_url = test_database_url().ok_or_else(|| anyhow::anyhow!("test database URL is missing"))?;
+    let database = Database::connect(&database_url).await?;
+    database.migrate().await?;
+
+    let admin = PgPoolOptions::new().connect(&database_url).await?;
+    let definition: String = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE tablename = 'log' AND indexname = 'idx_log_topic0_chain_order'",
+    )
+    .fetch_one(&admin)
+    .await?;
+    assert!(definition.contains("block_number, tx_index, log_index"));
+    Ok(())
+}

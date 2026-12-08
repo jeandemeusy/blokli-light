@@ -70,7 +70,10 @@ async fn follow(database: &Database, rpc: &RpcClient, config: IndexerConfig) -> 
 }
 
 /// Interval between full anti-join sweeps for blocks that were filled out of order.
-const BLOCK_SWEEP_INTERVAL: Duration = Duration::from_secs(900);
+///
+/// Each sweep scans the whole log table, which takes tens of seconds on a large database, and it
+/// only finds work after a backfill inserted logs inside the filled range, so it runs hourly.
+const BLOCK_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Cursor-based filler for the `block` table.
 ///
