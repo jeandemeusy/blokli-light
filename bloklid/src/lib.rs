@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod database;
+pub mod fees;
 pub mod indexer;
 pub mod rpc;
 pub mod source;

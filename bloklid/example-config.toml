@@ -44,3 +44,12 @@ source_poll_interval = "30s"
 # otlp_endpoint = "http://localhost:4318"
 metric_export_interval = "15s"
 otlp_signals           = "metrics"
+
+# Optional fee market collector: one block_fee row per block from from_block to the confirmed head
+# (indexer.confirmations behind the RPC head). New blocks are followed first, then history is
+# filled newest first down to from_block. Progress is the stored block range, so a restart resumes
+# there. It needs an RPC that answers eth_feeHistory for the whole range and uses the same
+# max_rpc_requests_per_sec limit. from_block must be after the London fork. Off by default.
+# [fees]
+# enabled    = true
+# from_block = 38000000
