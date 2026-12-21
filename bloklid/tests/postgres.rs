@@ -1,4 +1,10 @@
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use blokli_light::{
     database::{BlockFee, BlockHeader, Database, NewSource, RawLog, SourceKind},
@@ -528,11 +534,6 @@ async fn block_fees_are_replaced_on_reorg_and_readable_by_the_reader_role() -> a
 #[tokio::test]
 #[ignore = "requires BLOKLI_LIGHT_TEST_DATABASE_URL; run `just test-postgres`"]
 async fn fee_collector_follows_then_backfills_resumes_and_replaces_reorgs() -> anyhow::Result<()> {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    };
-
     let database_url = test_database_url().ok_or_else(|| anyhow::anyhow!("test database URL is missing"))?;
     let database = Database::connect(&database_url).await?;
     database.migrate().await?;

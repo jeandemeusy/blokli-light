@@ -145,3 +145,36 @@ async fn block_fees_reject_blocks_without_a_base_fee() -> anyhow::Result<()> {
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn block_fees_leave_blob_fields_empty_when_absent() -> anyhow::Result<()> {
+    let mut server = mockito::Server::new_async().await;
+    let _blocks = server
+        .mock("POST", "/")
+        .match_body(Matcher::Regex(r#""eth_getBlockByNumber""#.to_owned()))
+        .with_status(200)
+        .with_body(format!(
+            "[{}]",
+            fee_block(1, 0x11, 1)
+                .replace(r#""blobGasUsed":"0x5","#, "")
+                .replace(r#""excessBlobGas":"0x6","#, "")
+        ))
+        .create_async()
+        .await;
+    let _history = server
+        .mock("POST", "/")
+        .match_body(Matcher::PartialJson(serde_json::json!({"method": "eth_feeHistory"})))
+        .with_status(200)
+        .with_body(
+            r#"{"jsonrpc":"2.0","id":2,"result":{"oldestBlock":"0x10","baseFeePerGas":["0x7","0x7"],"gasUsedRatio":[0.5],"reward":[["0x1","0x2","0x3","0x4","0x5"]]}}"#,
+        )
+        .create_async()
+        .await;
+
+    let rpc = RpcClient::new(&server.url())?;
+    let fees = rpc.block_fees(0x10, 0x10).await?;
+
+    assert_eq!((fees[0].blob_gas_used, fees[0].excess_blob_gas), (None, None));
+    assert_eq!(fees[0].priority_fees, Some([1, 2, 3, 4, 5]));
+    Ok(())
+}
