@@ -39,6 +39,22 @@ erDiagram
         bytea hash
         timestamptz timestamp
     }
+    block_fee {
+        bigint number PK
+        bytea hash
+        timestamptz timestamp
+        numeric base_fee_per_gas
+        bigint gas_used
+        bigint gas_limit
+        integer tx_count
+        bigint blob_gas_used
+        bigint excess_blob_gas
+        numeric priority_fee_p10
+        numeric priority_fee_p25
+        numeric priority_fee_p50
+        numeric priority_fee_p75
+        numeric priority_fee_p90
+    }
     log_topic_info {
         bigint id PK
         bytea address

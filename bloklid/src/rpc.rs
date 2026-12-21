@@ -9,14 +9,17 @@ use std::{
 };
 
 use reqwest::Client;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{
+    Deserialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::{sync::Mutex, time::sleep};
 use url::Url;
 
 use crate::{
-    database::{BlockHeader, RawLog},
+    database::{BlockFee, BlockHeader, RawLog},
     source::format_address,
     telemetry,
 };
@@ -33,6 +36,9 @@ pub struct LogFilter {
     /// Inclusive last block.
     pub to_block: u64,
 }
+
+/// Percentiles requested from `eth_feeHistory`. They map onto the fixed `priority_fee_p*` columns.
+pub const FEE_PERCENTILES: [u8; 5] = [10, 25, 50, 75, 90];
 
 /// HTTP JSON-RPC client with a learned `eth_getLogs` block-range limit.
 #[derive(Clone, Debug)]
@@ -117,6 +123,70 @@ impl RpcClient {
     /// A batch counts once against the request-rate limit, which is what makes timestamp backfills
     /// affordable on providers that throttle per request.
     pub async fn block_headers(&self, block_numbers: &[u64]) -> Result<Vec<BlockHeader>, RpcError> {
+        self.blocks(block_numbers)
+            .await?
+            .into_iter()
+            .zip(block_numbers)
+            .map(|(block, number)| block.into_header(*number))
+            .collect()
+    }
+
+    /// Returns the fee market data for the inclusive range `low..=high`.
+    ///
+    /// Header fields come from one JSON-RPC batch and the priority-fee percentiles from one
+    /// `eth_feeHistory` call, so the range must not exceed the provider's fee-history limit.
+    pub async fn block_fees(&self, low: u64, high: u64) -> Result<Vec<BlockFee>, RpcError> {
+        if low > high {
+            return Err(RpcError::InvalidBlockRange {
+                from_block: low,
+                to_block: high,
+            });
+        }
+        let numbers = (low..=high).collect::<Vec<_>>();
+        let blocks = self.blocks(&numbers).await?;
+        let rewards = self.fee_history(high, high - low + 1).await?;
+        blocks
+            .into_iter()
+            .zip(rewards)
+            .zip(numbers)
+            .map(|((block, rewards), number)| block.into_fee(number, rewards))
+            .collect()
+    }
+
+    /// Returns priority fees at [`FEE_PERCENTILES`] for the `count` blocks ending at `newest`.
+    async fn fee_history(&self, newest: u64, count: u64) -> Result<Vec<Option<[u128; 5]>>, RpcError> {
+        let history: RpcFeeHistory = self
+            .call(
+                "eth_feeHistory",
+                json!([format_quantity(count), format_quantity(newest), FEE_PERCENTILES]),
+            )
+            .await?;
+        let oldest = newest + 1 - count;
+        if parse_quantity(&history.oldest_block)? != oldest || history.reward.len() as u64 != count {
+            return Err(RpcError::InvalidFeeHistory { oldest, newest });
+        }
+        history
+            .reward
+            .iter()
+            .map(|row| {
+                // Some clients return no percentiles for a block without transactions.
+                if row.is_empty() {
+                    return Ok(None);
+                }
+                let values = row
+                    .iter()
+                    .map(|value| parse_quantity_u128(value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                values
+                    .try_into()
+                    .map(Some)
+                    .map_err(|_| RpcError::InvalidFeeHistory { oldest, newest })
+            })
+            .collect()
+    }
+
+    /// Fetches several blocks, without their transactions, using one JSON-RPC batch request.
+    async fn blocks(&self, block_numbers: &[u64]) -> Result<Vec<RpcBlock>, RpcError> {
         if block_numbers.is_empty() {
             return Ok(Vec::new());
         }
@@ -148,7 +218,7 @@ impl RpcClient {
                 .await?;
 
             // Providers may answer a batch in any order, so match by request id.
-            let mut headers = Vec::with_capacity(block_numbers.len());
+            let mut blocks = Vec::with_capacity(block_numbers.len());
             for (offset, number) in block_numbers.iter().enumerate() {
                 let id = first_id + offset as u64;
                 let response = responses
@@ -161,10 +231,9 @@ impl RpcClient {
                         message: error.message.clone(),
                     });
                 }
-                let block = response.result.as_ref().ok_or(RpcError::BlockNotFound(*number))?;
-                headers.push(block.clone().into_header(*number)?);
+                blocks.push(response.result.clone().ok_or(RpcError::BlockNotFound(*number))?);
             }
-            Ok(headers)
+            Ok(blocks)
         }
         .await;
         telemetry::record_rpc_request("eth_getBlockByNumber", result.is_ok());
@@ -301,10 +370,27 @@ struct RpcLog {
     removed: bool,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RpcFeeHistory {
+    oldest_block: String,
+    #[serde(default)]
+    reward: Vec<Vec<String>>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RpcBlock {
     hash: String,
     timestamp: String,
+    base_fee_per_gas: Option<String>,
+    gas_used: Option<String>,
+    gas_limit: Option<String>,
+    blob_gas_used: Option<String>,
+    excess_blob_gas: Option<String>,
+    // Only the length is needed, so the hashes are not allocated.
+    #[serde(default)]
+    transactions: Vec<IgnoredAny>,
 }
 
 impl RpcBlock {
@@ -313,6 +399,24 @@ impl RpcBlock {
             number,
             hash: parse_fixed_hex(&self.hash)?,
             timestamp: parse_quantity(&self.timestamp)?,
+        })
+    }
+}
+
+impl RpcBlock {
+    fn into_fee(self, number: u64, priority_fees: Option<[u128; 5]>) -> Result<BlockFee, RpcError> {
+        let required = |value: &Option<String>| value.clone().ok_or(RpcError::MissingBlockField(number));
+        Ok(BlockFee {
+            number,
+            hash: parse_fixed_hex(&self.hash)?,
+            timestamp: parse_quantity(&self.timestamp)?,
+            base_fee_per_gas: parse_quantity_u128(&required(&self.base_fee_per_gas)?)?,
+            gas_used: parse_quantity(&required(&self.gas_used)?)?,
+            gas_limit: parse_quantity(&required(&self.gas_limit)?)?,
+            tx_count: u32::try_from(self.transactions.len()).unwrap_or(u32::MAX),
+            blob_gas_used: self.blob_gas_used.as_deref().map(parse_quantity).transpose()?,
+            excess_blob_gas: self.excess_blob_gas.as_deref().map(parse_quantity).transpose()?,
+            priority_fees,
         })
     }
 }
@@ -349,6 +453,13 @@ fn parse_quantity(quantity: &str) -> Result<u64, RpcError> {
         return Err(RpcError::InvalidQuantity(quantity.to_owned()));
     };
     u64::from_str_radix(quantity, 16).map_err(|_| RpcError::InvalidQuantity(format!("0x{quantity}")))
+}
+
+fn parse_quantity_u128(quantity: &str) -> Result<u128, RpcError> {
+    let Some(digits) = quantity.strip_prefix("0x") else {
+        return Err(RpcError::InvalidQuantity(quantity.to_owned()));
+    };
+    u128::from_str_radix(digits, 16).map_err(|_| RpcError::InvalidQuantity(quantity.to_owned()))
 }
 
 fn format_quantity(value: u64) -> String {
@@ -424,6 +535,17 @@ pub enum RpcError {
     /// A block expected below the finalised head was absent.
     #[error("block {0} was not returned by the RPC")]
     BlockNotFound(u64),
+    /// A block lacks a header field required for fee data, for example `baseFeePerGas` before London.
+    #[error("block {0} lacks fee fields; fees.from_block must be after the London fork")]
+    MissingBlockField(u64),
+    /// `eth_feeHistory` answered with a different range or shape than requested.
+    #[error("eth_feeHistory returned unexpected data for blocks {oldest} to {newest}")]
+    InvalidFeeHistory {
+        /// First requested block.
+        oldest: u64,
+        /// Last requested block.
+        newest: u64,
+    },
 }
 
 #[cfg(test)]

@@ -28,9 +28,31 @@ pub struct Config {
     /// Deployment-defined sources reconciled at startup.
     #[serde(default)]
     pub source: BTreeMap<String, SourceConfig>,
+    /// Optional per-block fee market collector. Disabled unless configured.
+    #[serde(default)]
+    pub fees: FeesConfig,
     /// Optional OpenTelemetry export settings.
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+}
+
+/// Fee market collector settings. The columns of `block_fee` are fixed.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeesConfig {
+    /// Whether the collector runs. Without it no fee RPC call is made and no row is written.
+    #[serde(default)]
+    pub enabled: bool,
+    /// First block to collect. Required when enabled, and must be after the London fork.
+    #[serde(default)]
+    pub from_block: Option<u64>,
+}
+
+impl FeesConfig {
+    /// Returns the first block to collect when the collector is enabled.
+    pub const fn active_from_block(&self) -> Option<u64> {
+        if self.enabled { self.from_block } else { None }
+    }
 }
 
 /// PostgreSQL writer connection settings.
@@ -144,7 +166,10 @@ impl Config {
     /// Loads and validates one TOML configuration file.
     pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
         let contents = fs::read_to_string(path).map_err(ConfigError::Read)?;
-        let config = toml::from_str(&contents).map_err(ConfigError::Parse)?;
+        let config: Self = toml::from_str(&contents).map_err(ConfigError::Parse)?;
+        if config.fees.enabled && config.fees.from_block.is_none() {
+            return Err(ConfigError::FeesFromBlockMissing);
+        }
         Ok(config)
     }
 }
@@ -189,6 +214,9 @@ pub enum ConfigError {
     /// TOML structure was invalid.
     #[error("invalid configuration")]
     Parse(#[source] toml::de::Error),
+    /// The fee collector was enabled without a start block.
+    #[error("fees.from_block is required when fees.enabled is true")]
+    FeesFromBlockMissing,
 }
 
 #[cfg(test)]
@@ -217,6 +245,29 @@ mod tests {
         assert!(config.source.is_empty());
         assert_eq!(config.indexer.source_poll_interval, Duration::from_secs(30));
         assert_eq!(config.indexer.backfill_concurrency, 2);
+    }
+
+    #[test]
+    fn fees_are_off_by_default_and_need_a_start_block_when_enabled() {
+        let minimal = r#"
+            [chain]
+            id = 100
+            network = "gnosis"
+            [database]
+            url = "postgresql://localhost/blokli_light"
+            "#;
+        let config: Config = toml::from_str(minimal).expect("minimal configuration should parse");
+        assert_eq!(config.fees.active_from_block(), None);
+
+        let config: Config = toml::from_str(&format!("{minimal}[fees]\nenabled = true\nfrom_block = 38000000\n"))
+            .expect("fees section should parse");
+        assert_eq!(config.fees.active_from_block(), Some(38_000_000));
+
+        let config: Config = toml::from_str(&format!("{minimal}[fees]\nenabled = false\nfrom_block = 5\n"))
+            .expect("disabled fees section should parse");
+        assert_eq!(config.fees.active_from_block(), None);
+
+        assert!(toml::from_str::<Config>(&format!("{minimal}[fees]\npercentiles = [50]\n")).is_err());
     }
 
     #[test]

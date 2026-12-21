@@ -50,6 +50,7 @@ static OTLP_HANDLE: OnceLock<ReloadHandle<Vec<BoxedLayer>, Registry>> = OnceLock
 static HEAD_BLOCK: AtomicU64 = AtomicU64::new(0);
 static INDEXED_BLOCK: AtomicU64 = AtomicU64::new(0);
 static SOURCE_STATES: OnceLock<Mutex<HashMap<String, SourceMetricState>>> = OnceLock::new();
+static FEE_STATE: Mutex<Option<FeeMetricState>> = Mutex::new(None);
 static METRICS: OnceLock<Metrics> = OnceLock::new();
 
 #[derive(Clone, Debug)]
@@ -60,7 +61,14 @@ struct SourceMetricState {
     source_type: &'static str,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FeeMetricState {
+    lag_blocks: u64,
+    backfill_block: u64,
+}
+
 struct Metrics {
+    fee_rows: Counter<u64>,
     rpc_requests: Counter<u64>,
     source_batches: Counter<u64>,
     source_blocks: Counter<u64>,
@@ -293,7 +301,21 @@ pub fn configure(config: &TelemetryConfig) -> Result<TelemetryHandles> {
                 observe_sources(observer, source_states, |source| u64::from(source.enabled));
             })
             .build();
+        meter
+            .u64_observable_gauge("blokli_light_fee_lag_blocks")
+            .with_description("Blocks between the newest block_fee row and the confirmed head")
+            .with_callback(|observer| observe_fees(observer, |state| state.lag_blocks))
+            .build();
+        meter
+            .u64_observable_gauge("blokli_light_fee_backfill_block")
+            .with_description("Lowest block with a block_fee row, which falls as the backfill progresses")
+            .with_callback(|observer| observe_fees(observer, |state| state.backfill_block))
+            .build();
         let metrics = Metrics {
+            fee_rows: meter
+                .u64_counter("blokli_light_fee_rows_total")
+                .with_description("block_fee rows written or replaced")
+                .build(),
             rpc_requests: meter
                 .u64_counter("blokli_light_rpc_requests_total")
                 .with_description("JSON-RPC requests issued by outcome and method")
@@ -362,6 +384,29 @@ pub fn record_source_states(finalised_head: u64, sources: &[Source]) {
                 },
             },
         );
+    }
+}
+
+/// Updates the fee collector gauges from the stored `block_fee` range and the confirmed head.
+pub fn record_fee_state(confirmed_head: u64, low: u64, high: u64) {
+    let mut state = FEE_STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *state = Some(FeeMetricState {
+        lag_blocks: confirmed_head.saturating_sub(high),
+        backfill_block: low,
+    });
+}
+
+/// Counts `block_fee` rows written by the fee collector.
+pub fn record_fee_rows(rows: usize) {
+    if let Some(metrics) = METRICS.get() {
+        metrics.fee_rows.add(u64::try_from(rows).unwrap_or(u64::MAX), &[]);
+    }
+}
+
+fn observe_fees(observer: &dyn opentelemetry::metrics::AsyncInstrument<u64>, value: impl Fn(FeeMetricState) -> u64) {
+    let state = *FEE_STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(state) = state {
+        observer.observe(value(state), &[]);
     }
 }
 

@@ -16,6 +16,31 @@ pub struct BlockHeader {
     pub timestamp: u64,
 }
 
+/// Fee market data of one block, in wei.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockFee {
+    /// Block number.
+    pub number: u64,
+    /// Canonical block hash.
+    pub hash: [u8; 32],
+    /// Block time in seconds since the Unix epoch.
+    pub timestamp: u64,
+    /// Base fee per gas.
+    pub base_fee_per_gas: u128,
+    /// Gas used by the block's transactions.
+    pub gas_used: u64,
+    /// Gas limit of the block.
+    pub gas_limit: u64,
+    /// Number of transactions in the block.
+    pub tx_count: u32,
+    /// Blob gas used, when the chain reports it.
+    pub blob_gas_used: Option<u64>,
+    /// Excess blob gas, when the chain reports it.
+    pub excess_blob_gas: Option<u64>,
+    /// Gas-weighted priority fees at the 10th, 25th, 50th, 75th and 90th percentile.
+    pub priority_fees: Option<[u128; 5]>,
+}
+
 /// A raw Ethereum log in the byte-exact layout persisted by blokli-light.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawLog {
@@ -610,6 +635,111 @@ impl Database {
         Ok(())
     }
 
+    /// Returns the lowest and highest stored `block_fee` numbers, or `None` while the table is empty.
+    pub async fn block_fee_bounds(&self) -> Result<Option<(u64, u64)>, DatabaseError> {
+        let (low, high): (Option<i64>, Option<i64>) = sqlx::query_as("SELECT min(number), max(number) FROM block_fee")
+            .fetch_one(&self.pool)
+            .await?;
+        match (low, high) {
+            (Some(low), Some(high)) => Ok(Some((
+                from_bigint("block_number", low)?,
+                from_bigint("block_number", high)?,
+            ))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Returns the stored hashes of `block_fee` rows in an inclusive block range.
+    pub async fn block_fee_hashes(&self, low: u64, high: u64) -> Result<Vec<(u64, [u8; 32])>, DatabaseError> {
+        let rows: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT number, hash FROM block_fee WHERE number BETWEEN $1 AND $2 ORDER BY number")
+                .bind(to_bigint("low", low)?)
+                .bind(to_bigint("high", high)?)
+                .fetch_all(&self.pool)
+                .await?;
+        rows.into_iter()
+            .map(|(number, hash)| {
+                Ok((
+                    from_bigint("block_number", number)?,
+                    hash.try_into()
+                        .map_err(|_| DatabaseError::InvalidStoredBlockHash(number))?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Stores fee rows idempotently, replacing a row whose hash changed in a reorganisation.
+    pub async fn store_block_fees(&self, fees: &[BlockFee]) -> Result<(), DatabaseError> {
+        if fees.is_empty() {
+            return Ok(());
+        }
+        let mut numbers = Vec::with_capacity(fees.len());
+        let mut hashes = Vec::with_capacity(fees.len());
+        let mut timestamps = Vec::with_capacity(fees.len());
+        let mut base_fees = Vec::with_capacity(fees.len());
+        let mut gas_used = Vec::with_capacity(fees.len());
+        let mut gas_limits = Vec::with_capacity(fees.len());
+        let mut tx_counts = Vec::with_capacity(fees.len());
+        let mut blob_gas_used = Vec::with_capacity(fees.len());
+        let mut excess_blob_gas = Vec::with_capacity(fees.len());
+        let mut percentiles: [Vec<Option<String>>; 5] = Default::default();
+        for fee in fees {
+            numbers.push(to_bigint("block_number", fee.number)?);
+            hashes.push(fee.hash.to_vec());
+            timestamps.push(to_bigint("block_timestamp", fee.timestamp)?);
+            base_fees.push(fee.base_fee_per_gas.to_string());
+            gas_used.push(to_bigint("gas_used", fee.gas_used)?);
+            gas_limits.push(to_bigint("gas_limit", fee.gas_limit)?);
+            tx_counts.push(i32::try_from(fee.tx_count).map_err(|_| DatabaseError::BigIntOverflow {
+                name: "tx_count",
+                value: u64::from(fee.tx_count),
+            })?);
+            blob_gas_used.push(fee.blob_gas_used.map(|v| to_bigint("blob_gas_used", v)).transpose()?);
+            excess_blob_gas.push(
+                fee.excess_blob_gas
+                    .map(|v| to_bigint("excess_blob_gas", v))
+                    .transpose()?,
+            );
+            for (index, column) in percentiles.iter_mut().enumerate() {
+                column.push(fee.priority_fees.map(|values| values[index].to_string()));
+            }
+        }
+        let [p10, p25, p50, p75, p90] = percentiles;
+        sqlx::query(
+            "INSERT INTO block_fee (number, hash, timestamp, base_fee_per_gas, gas_used, gas_limit, tx_count, \
+             blob_gas_used, excess_blob_gas, priority_fee_p10, priority_fee_p25, priority_fee_p50, priority_fee_p75, \
+             priority_fee_p90) SELECT u.number, u.hash, to_timestamp(u.timestamp), u.base_fee::numeric, u.gas_used, \
+             u.gas_limit, u.tx_count, u.blob_gas_used, u.excess_blob_gas, u.p10::numeric, u.p25::numeric, \
+             u.p50::numeric, u.p75::numeric, u.p90::numeric FROM UNNEST($1::bigint[], $2::bytea[], $3::bigint[], \
+             $4::text[], $5::bigint[], $6::bigint[], $7::integer[], $8::bigint[], $9::bigint[], $10::text[], \
+             $11::text[], $12::text[], $13::text[], $14::text[]) AS u(number, hash, timestamp, base_fee, gas_used, \
+             gas_limit, tx_count, blob_gas_used, excess_blob_gas, p10, p25, p50, p75, p90) ON CONFLICT (number) DO \
+             UPDATE SET hash = EXCLUDED.hash, timestamp = EXCLUDED.timestamp, base_fee_per_gas = \
+             EXCLUDED.base_fee_per_gas, gas_used = EXCLUDED.gas_used, gas_limit = EXCLUDED.gas_limit, tx_count = \
+             EXCLUDED.tx_count, blob_gas_used = EXCLUDED.blob_gas_used, excess_blob_gas = EXCLUDED.excess_blob_gas, \
+             priority_fee_p10 = EXCLUDED.priority_fee_p10, priority_fee_p25 = EXCLUDED.priority_fee_p25, \
+             priority_fee_p50 = EXCLUDED.priority_fee_p50, priority_fee_p75 = EXCLUDED.priority_fee_p75, \
+             priority_fee_p90 = EXCLUDED.priority_fee_p90 WHERE block_fee.hash <> EXCLUDED.hash",
+        )
+        .bind(numbers)
+        .bind(hashes)
+        .bind(timestamps)
+        .bind(base_fees)
+        .bind(gas_used)
+        .bind(gas_limits)
+        .bind(tx_counts)
+        .bind(blob_gas_used)
+        .bind(excess_blob_gas)
+        .bind(p10)
+        .bind(p25)
+        .bind(p50)
+        .bind(p75)
+        .bind(p90)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Marks logs from replaced versions of one block as removed without deleting history.
     pub async fn mark_noncanonical_logs_removed(
         &self,
@@ -865,6 +995,9 @@ pub enum DatabaseError {
     /// A source batch was committed for a source that is disabled or absent.
     #[error("enabled source '{0}' was not found")]
     EnabledSourceNotFound(String),
+    /// A persisted block hash is not 32 bytes.
+    #[error("stored hash of block {0} is invalid")]
+    InvalidStoredBlockHash(i64),
     /// A persisted source topic is not a complete 32-byte hash.
     #[error("stored source topic is invalid: {0}")]
     InvalidStoredTopic(String),
