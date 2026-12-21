@@ -4,6 +4,7 @@ use anyhow::{Error as AnyhowError, Result, anyhow, bail};
 use blokli_light::{
     config::{Config, SourceConfig},
     database::{Database, NewSource, SourceKind},
+    fees::{self, FeeConfig},
     indexer::{IndexerConfig, run},
     rpc::RpcClient,
     source::{format_address, normalize_events, parse_address},
@@ -320,6 +321,7 @@ async fn main() -> ExitCode {
                         .backfill_concurrency
                         .or_else(|| file_config.as_ref().map(|config| config.indexer.backfill_concurrency))
                         .unwrap_or(2),
+                    fees_from_block: file_config.as_ref().and_then(|config| config.fees.active_from_block()),
                     chain_id,
                     network,
                     declarative_sources,
@@ -345,6 +347,7 @@ struct RuntimeConfig<'a> {
     source_poll_interval: Duration,
     max_rpc_requests_per_sec: u32,
     backfill_concurrency: usize,
+    fees_from_block: Option<u64>,
     chain_id: u64,
     network: &'a str,
     declarative_sources: &'a BTreeMap<String, SourceConfig>,
@@ -405,7 +408,24 @@ async fn run_indexer(database: &Database, config: RuntimeConfig<'_>) -> ExitCode
             return ExitCode::FAILURE;
         }
     }
-    match run(
+    let fees = async {
+        match config.fees_from_block {
+            Some(from_block) => {
+                fees::run(
+                    database,
+                    &rpc,
+                    FeeConfig {
+                        from_block,
+                        confirmations: config.confirmations,
+                        poll_interval: config.poll_interval,
+                    },
+                )
+                .await
+            }
+            None => std::future::pending().await,
+        }
+    };
+    let indexer = run(
         database,
         &rpc,
         IndexerConfig {
@@ -415,10 +435,9 @@ async fn run_indexer(database: &Database, config: RuntimeConfig<'_>) -> ExitCode
             source_poll_interval: config.source_poll_interval,
             backfill_concurrency: config.backfill_concurrency,
         },
-    )
-    .await
-    {
-        Ok(()) => ExitCode::SUCCESS,
+    );
+    match tokio::try_join!(indexer, fees) {
+        Ok(_) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(%error, "indexer stopped");
             ExitCode::FAILURE

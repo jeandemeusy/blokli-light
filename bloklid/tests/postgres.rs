@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use blokli_light::{
     database::{BlockFee, BlockHeader, Database, NewSource, RawLog, SourceKind},
+    fees::{FeeCollector, FeeConfig},
     indexer::{BlockHeaderFiller, IndexerConfig, run_once},
     rpc::RpcClient,
 };
@@ -521,5 +522,112 @@ async fn block_fees_are_replaced_on_reorg_and_readable_by_the_reader_role() -> a
         .execute(&reader)
         .await?;
     assert!(sqlx::query("DELETE FROM block_fee").execute(&reader).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires BLOKLI_LIGHT_TEST_DATABASE_URL; run `just test-postgres`"]
+async fn fee_collector_follows_then_backfills_resumes_and_replaces_reorgs() -> anyhow::Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    let database_url = test_database_url().ok_or_else(|| anyhow::anyhow!("test database URL is missing"))?;
+    let database = Database::connect(&database_url).await?;
+    database.migrate().await?;
+    let admin = PgPoolOptions::new().connect(&database_url).await?;
+    sqlx::query("TRUNCATE TABLE block_fee").execute(&admin).await?;
+
+    // A chain whose head and block hashes the test controls. Block hashes are `[salt; 32]`.
+    let head = Arc::new(AtomicU64::new(1_000));
+    let salt = Arc::new(AtomicU64::new(1));
+    let fee_history_calls = Arc::new(AtomicU64::new(0));
+    let mut server = mockito::Server::new_async().await;
+    {
+        let (head, salt, fee_history_calls) = (head.clone(), salt.clone(), fee_history_calls.clone());
+        server
+            .mock("POST", "/")
+            .with_status(200)
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().expect("request body")).expect("json");
+                let quantity = |value: &serde_json::Value| {
+                    u64::from_str_radix(value.as_str().expect("quantity").trim_start_matches("0x"), 16).expect("hex")
+                };
+                let response = if let Some(calls) = body.as_array() {
+                    serde_json::Value::Array(
+                        calls
+                            .iter()
+                            .map(|call| {
+                                let number = quantity(&call["params"][0]);
+                                json!({"jsonrpc": "2.0", "id": call["id"], "result": {
+                                    "hash": format!("0x{}", hex::encode([u8::try_from(salt.load(Ordering::SeqCst)).unwrap_or(0); 32])),
+                                    "timestamp": format!("0x{:x}", number * 5),
+                                    "baseFeePerGas": "0x7",
+                                    "gasUsed": format!("0x{number:x}"),
+                                    "gasLimit": "0x3e8",
+                                    "transactions": [format!("0x{}", hex::encode([1; 32]))],
+                                }})
+                            })
+                            .collect(),
+                    )
+                } else if body["method"] == "eth_blockNumber" {
+                    json!({"jsonrpc": "2.0", "id": body["id"], "result": format!("0x{:x}", head.load(Ordering::SeqCst))})
+                } else {
+                    fee_history_calls.fetch_add(1, Ordering::SeqCst);
+                    let (count, newest) = (quantity(&body["params"][0]), quantity(&body["params"][1]));
+                    json!({"jsonrpc": "2.0", "id": body["id"], "result": {
+                        "oldestBlock": format!("0x{:x}", newest + 1 - count),
+                        "reward": (0..count).map(|_| ["0x1", "0x2", "0x3", "0x4", "0x5"]).collect::<Vec<_>>(),
+                    }})
+                };
+                serde_json::to_vec(&response).expect("response")
+            })
+            .create_async()
+            .await;
+    }
+    let rpc = RpcClient::new(&server.url())?;
+    let config = FeeConfig {
+        from_block: 800,
+        confirmations: 3,
+        poll_interval: Duration::from_secs(1),
+    };
+
+    // Confirmed head is 997. The first batch is the newest 100 blocks.
+    let mut collector = FeeCollector::seed(&database, config).await?;
+    assert_eq!(collector.fill_once(&database, &rpc).await?, 100);
+    assert_eq!(database.block_fee_bounds().await?, Some((898, 997)));
+
+    // A restart resumes from the stored range and goes on below it, down to from_block.
+    let mut collector = FeeCollector::seed(&database, config).await?;
+    assert_eq!(collector.fill_once(&database, &rpc).await?, 98);
+    assert_eq!(database.block_fee_bounds().await?, Some((800, 997)));
+    assert_eq!(fee_history_calls.load(Ordering::SeqCst), 2);
+
+    // New blocks above the range are filled before anything else, and no block is skipped.
+    head.store(1_010, Ordering::SeqCst);
+    assert_eq!(collector.fill_once(&database, &rpc).await?, 10);
+    assert_eq!(database.block_fee_bounds().await?, Some((800, 1_007)));
+    let (count, base_fee, p90): (i64, String, String) =
+        sqlx::query_as("SELECT count(*), max(base_fee_per_gas)::text, max(priority_fee_p90)::text FROM block_fee")
+            .fetch_one(&admin)
+            .await?;
+    assert_eq!((count, base_fee.as_str(), p90.as_str()), (208, "7", "5"));
+
+    // Caught up and below nothing: no fee history call, and no rows change while hashes match.
+    let calls = fee_history_calls.load(Ordering::SeqCst);
+    assert_eq!(collector.fill_once(&database, &rpc).await?, 0);
+    assert_eq!(fee_history_calls.load(Ordering::SeqCst), calls);
+
+    // A canonical hash change in the recent window replaces the stored rows.
+    salt.store(2, Ordering::SeqCst);
+    assert_eq!(collector.fill_once(&database, &rpc).await?, 7);
+    let replaced: i64 = sqlx::query_scalar("SELECT count(*) FROM block_fee WHERE hash = $1")
+        .bind(vec![2_u8; 32])
+        .fetch_one(&admin)
+        .await?;
+    assert_eq!(replaced, 7);
+    assert_eq!(collector.fill_once(&database, &rpc).await?, 0);
     Ok(())
 }
