@@ -7,7 +7,7 @@ homepage    = "https://hoprnet.org/"
 license     = "GPL-3.0-only"
 name        = "blokli-light"
 repository  = "https://github.com/jeandemeusy/blokli-light"
-version     = "0.1.0"
+version     = "0.2.0"
 
 [lints]
 workspace = true

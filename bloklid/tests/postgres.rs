@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use blokli_light::{
-    database::{BlockHeader, Database, NewSource, RawLog, SourceKind},
+    database::{BlockFee, BlockHeader, Database, NewSource, RawLog, SourceKind},
     indexer::{BlockHeaderFiller, IndexerConfig, run_once},
     rpc::RpcClient,
 };
@@ -440,5 +440,86 @@ async fn migrations_create_the_topic0_chain_order_index() -> anyhow::Result<()> 
     .fetch_one(&admin)
     .await?;
     assert!(definition.contains("block_number, tx_index, log_index"));
+    Ok(())
+}
+
+fn sample_fee(number: u64, hash_byte: u8) -> BlockFee {
+    BlockFee {
+        number,
+        hash: [hash_byte; 32],
+        timestamp: number * 5,
+        base_fee_per_gas: 7,
+        gas_used: 1_000,
+        gas_limit: 2_000,
+        tx_count: 3,
+        blob_gas_used: None,
+        excess_blob_gas: None,
+        priority_fees: Some([1, 2, 3, 4, u128::from(u64::MAX) * 10]),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires BLOKLI_LIGHT_TEST_DATABASE_URL; run `just test-postgres`"]
+async fn block_fees_are_replaced_on_reorg_and_readable_by_the_reader_role() -> anyhow::Result<()> {
+    let database_url = test_database_url().ok_or_else(|| anyhow::anyhow!("test database URL is missing"))?;
+    let database = Database::connect(&database_url).await?;
+    database.migrate().await?;
+    let admin = PgPoolOptions::new().connect(&database_url).await?;
+    sqlx::query("TRUNCATE TABLE block_fee").execute(&admin).await?;
+
+    assert_eq!(database.block_fee_bounds().await?, None);
+    database
+        .store_block_fees(&[sample_fee(10, 1), sample_fee(11, 1), sample_fee(12, 1)])
+        .await?;
+    assert_eq!(database.block_fee_bounds().await?, Some((10, 12)));
+    assert_eq!(
+        database.block_fee_hashes(11, 12).await?,
+        vec![(11, [1; 32]), (12, [1; 32])]
+    );
+
+    // The same hash is left alone, a different hash replaces the whole row.
+    let mut changed = sample_fee(11, 9);
+    changed.base_fee_per_gas = 99;
+    changed.priority_fees = None;
+    let mut unchanged = sample_fee(12, 1);
+    unchanged.base_fee_per_gas = 99;
+    database.store_block_fees(&[changed, unchanged]).await?;
+    let rows: Vec<(i64, Vec<u8>, String, Option<String>)> = sqlx::query_as(
+        "SELECT number, hash, base_fee_per_gas::text, priority_fee_p90::text FROM block_fee WHERE number >= 11 ORDER \
+         BY number",
+    )
+    .fetch_all(&admin)
+    .await?;
+    assert_eq!(rows[0], (11, vec![9; 32], "99".to_owned(), None));
+    assert_eq!(
+        rows[1],
+        (
+            12,
+            vec![1; 32],
+            "7".to_owned(),
+            Some("184467440737095516150".to_owned())
+        )
+    );
+
+    let reader_user = "blokli_reader_fee_test";
+    let reader_password = "reader-test-password";
+    database.provision_reader(reader_user, reader_password).await?;
+    let mut reader_url = Url::parse(&database_url)?;
+    reader_url
+        .set_username(reader_user)
+        .map_err(|()| anyhow::anyhow!("invalid reader username"))?;
+    reader_url
+        .set_password(Some(reader_password))
+        .map_err(|()| anyhow::anyhow!("invalid reader password"))?;
+    let reader = PgPoolOptions::new().connect(reader_url.as_str()).await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM block_fee")
+        .fetch_one(&reader)
+        .await?;
+    assert_eq!(count, 3);
+    assert!(sqlx::query("DELETE FROM block_fee").execute(&reader).await.is_err());
+    sqlx::query("SET default_transaction_read_only = off")
+        .execute(&reader)
+        .await?;
+    assert!(sqlx::query("DELETE FROM block_fee").execute(&reader).await.is_err());
     Ok(())
 }
