@@ -113,14 +113,23 @@ async fn postgres_storage_origin_and_reader_contract() -> anyhow::Result<()> {
         events: None,
     };
     database.upsert_config_source(&configured).await?;
-    assert_eq!(database.disable_removed_config_sources(&[]).await?, 1);
-    let configured = database
-        .list_sources()
-        .await?
-        .into_iter()
+    assert_eq!(
+        database
+            .disable_removed_config_sources(&["new-configured-contract".to_owned()])
+            .await?,
+        1
+    );
+    let sources = database.list_sources().await?;
+    let configured = sources
+        .iter()
         .find(|source| source.name == "configured-vault")
         .ok_or_else(|| anyhow::anyhow!("configured source disappeared"))?;
     assert!(!configured.enabled);
+    let kept = sources
+        .iter()
+        .find(|source| source.name == "new-configured-contract")
+        .ok_or_else(|| anyhow::anyhow!("kept configured source disappeared"))?;
+    assert!(kept.enabled);
 
     let reader_user = "blokli_reader_test";
     let reader_password = "reader-test-password";
