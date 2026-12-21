@@ -1,10 +1,15 @@
 //! Opt-in collector for the per-block `block_fee` table.
 
-use std::time::Duration;
+use std::{convert::Infallible, time::Duration};
 
 use tokio::time::sleep;
 
-use crate::{database::Database, indexer::IndexerError, rpc::RpcClient, telemetry};
+use crate::{
+    database::Database,
+    indexer::IndexerError,
+    rpc::{RpcClient, RpcError},
+    telemetry,
+};
 
 /// Blocks fetched per iteration: one JSON-RPC header batch and one `eth_feeHistory` call.
 const FEE_BATCH_SIZE: u64 = 100;
@@ -30,6 +35,7 @@ pub struct FeeConfig {
 pub struct FeeCollector {
     config: FeeConfig,
     range: Option<(u64, u64)>,
+    batch_size: u64,
 }
 
 impl FeeCollector {
@@ -38,12 +44,31 @@ impl FeeCollector {
         Ok(Self {
             config,
             range: database.block_fee_bounds().await?,
+            batch_size: FEE_BATCH_SIZE,
         })
     }
 
     /// Stores one batch of missing blocks, or replaces rows that a reorganisation changed.
     /// Returns how many rows were written.
+    ///
+    /// A capped or short `eth_feeHistory` answer halves the batch size, down to one block.
     pub async fn fill_once(&mut self, database: &Database, rpc: &RpcClient) -> Result<usize, IndexerError> {
+        loop {
+            match self.fill_batch(database, rpc).await {
+                Err(IndexerError::Rpc(RpcError::InvalidFeeHistory { .. })) if self.batch_size > 1 => {
+                    self.batch_size = (self.batch_size / 2).max(1);
+                    tracing::warn!(
+                        batch_size = self.batch_size,
+                        "eth_feeHistory answer was capped; shrinking batch"
+                    );
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn fill_batch(&mut self, database: &Database, rpc: &RpcClient) -> Result<usize, IndexerError> {
+        let size = self.batch_size;
         let head = rpc.head_block().await?;
         let confirmed = head.saturating_sub(self.config.confirmations);
         let from_block = self.config.from_block;
@@ -56,9 +81,9 @@ impl FeeCollector {
         }
 
         let batch = match self.range {
-            None => Some((confirmed.saturating_sub(FEE_BATCH_SIZE - 1).max(from_block), confirmed)),
-            Some((_, high)) if high < confirmed => Some((high + 1, confirmed.min(high + FEE_BATCH_SIZE))),
-            Some((low, _)) if low > from_block => Some((low.saturating_sub(FEE_BATCH_SIZE).max(from_block), low - 1)),
+            None => Some((confirmed.saturating_sub(size - 1).max(from_block), confirmed)),
+            Some((_, high)) if high < confirmed => Some((high + 1, confirmed.min(high + size))),
+            Some((low, _)) if low > from_block => Some((low.saturating_sub(size).max(from_block), low - 1)),
             Some(_) => None,
         };
         let written = match batch {
@@ -118,26 +143,28 @@ impl FeeCollector {
 }
 
 /// Keeps the `block_fee` table filled until the process is stopped.
-pub async fn run(database: &Database, rpc: &RpcClient, config: FeeConfig) -> Result<(), IndexerError> {
-    if config.poll_interval.is_zero() {
-        return Err(IndexerError::ZeroPollInterval);
-    }
-    let mut collector = FeeCollector::seed(database, config).await?;
-    let mut rpc_failures = 0_u32;
+///
+/// Failures are logged and retried with a growing delay, never returned, so the fee collector can
+/// not stop log indexing.
+pub async fn run(database: &Database, rpc: &RpcClient, config: FeeConfig) -> Infallible {
+    let mut failures = 0_u32;
     loop {
-        match collector.fill_once(database, rpc).await {
-            Ok(0) => {
-                rpc_failures = 0;
-                sleep(config.poll_interval).await;
-            }
-            Ok(_) => rpc_failures = 0,
-            Err(IndexerError::Rpc(error)) if rpc_failures < 5 => {
-                rpc_failures += 1;
-                let delay = Duration::from_secs(2_u64.saturating_pow(rpc_failures));
-                tracing::warn!(%error, rpc_failures, ?delay, "fee collection failed; retrying");
-                sleep(delay).await;
-            }
-            Err(error) => return Err(error),
-        }
+        let result = match FeeCollector::seed(database, config).await {
+            Ok(mut collector) => loop {
+                match collector.fill_once(database, rpc).await {
+                    Ok(0) => {
+                        failures = 0;
+                        sleep(config.poll_interval).await;
+                    }
+                    Ok(_) => failures = 0,
+                    Err(error) => break error,
+                }
+            },
+            Err(error) => error,
+        };
+        failures = failures.saturating_add(1);
+        let delay = Duration::from_secs(2_u64.saturating_pow(failures.min(8)));
+        tracing::warn!(%result, failures, ?delay, "fee collection failed; retrying");
+        sleep(delay).await;
     }
 }

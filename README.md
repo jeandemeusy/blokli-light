@@ -19,7 +19,8 @@ headers are fetched newest first in JSON-RPC batches, and a reorganised block's 
 The optional `[fees]` section (`enabled`, `from_block`; off by default) fills `block_fee` with one row per block: base fee, gas used and
 limit, transaction count, blob gas and the 10th, 25th, 50th, 75th and 90th percentile priority fees from `eth_feeHistory`. It stays
 `indexer.confirmations` behind the head, follows new blocks first, then backfills newest first down to `from_block`, resumes from the stored
-range after a restart and replaces rows whose block hash changed.
+range after a restart and replaces rows whose block hash changed. Once caught up, reorgs of confirmed blocks are only re-checked within
+2×`indexer.confirmations` of the confirmed head. Fee collector failures are logged and retried; they never stop log indexing.
 
 Each deployment supplies its EIP-155 chain ID, HOPR deployment label, addresses, deployment blocks, and optional event signatures in its
 configuration. The label is persisted in `chain_info.network` so Arrakis can continue identifying the HOPR network from the database. Run a

@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, fs::OpenOptions, io::Write, path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    collections::BTreeMap, convert::Infallible, fs::OpenOptions, io::Write, path::PathBuf, process::ExitCode,
+    time::Duration,
+};
 
 use anyhow::{Error as AnyhowError, Result, anyhow, bail};
 use blokli_light::{
@@ -422,7 +425,7 @@ async fn run_indexer(database: &Database, config: RuntimeConfig<'_>) -> ExitCode
                 )
                 .await
             }
-            None => std::future::pending().await,
+            None => std::future::pending::<Infallible>().await,
         }
     };
     let indexer = run(
@@ -436,8 +439,13 @@ async fn run_indexer(database: &Database, config: RuntimeConfig<'_>) -> ExitCode
             backfill_concurrency: config.backfill_concurrency,
         },
     );
-    match tokio::try_join!(indexer, fees) {
-        Ok(_) => ExitCode::SUCCESS,
+    // The fee collector never returns, so only the indexer ends the process.
+    let result = tokio::select! {
+        result = indexer => result,
+        never = fees => match never {},
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(%error, "indexer stopped");
             ExitCode::FAILURE

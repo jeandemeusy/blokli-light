@@ -154,7 +154,7 @@ impl RpcClient {
     }
 
     /// Returns priority fees at [`FEE_PERCENTILES`] for the `count` blocks ending at `newest`.
-    async fn fee_history(&self, newest: u64, count: u64) -> Result<Vec<[u128; 5]>, RpcError> {
+    async fn fee_history(&self, newest: u64, count: u64) -> Result<Vec<Option<[u128; 5]>>, RpcError> {
         let history: RpcFeeHistory = self
             .call(
                 "eth_feeHistory",
@@ -169,12 +169,17 @@ impl RpcClient {
             .reward
             .iter()
             .map(|row| {
+                // Some clients return no percentiles for a block without transactions.
+                if row.is_empty() {
+                    return Ok(None);
+                }
                 let values = row
                     .iter()
                     .map(|value| parse_quantity_u128(value))
                     .collect::<Result<Vec<_>, _>>()?;
                 values
                     .try_into()
+                    .map(Some)
                     .map_err(|_| RpcError::InvalidFeeHistory { oldest, newest })
             })
             .collect()
@@ -399,7 +404,7 @@ impl RpcBlock {
 }
 
 impl RpcBlock {
-    fn into_fee(self, number: u64, priority_fees: [u128; 5]) -> Result<BlockFee, RpcError> {
+    fn into_fee(self, number: u64, priority_fees: Option<[u128; 5]>) -> Result<BlockFee, RpcError> {
         let required = |value: &Option<String>| value.clone().ok_or(RpcError::MissingBlockField(number));
         Ok(BlockFee {
             number,
@@ -411,7 +416,7 @@ impl RpcBlock {
             tx_count: u32::try_from(self.transactions.len()).unwrap_or(u32::MAX),
             blob_gas_used: self.blob_gas_used.as_deref().map(parse_quantity).transpose()?,
             excess_blob_gas: self.excess_blob_gas.as_deref().map(parse_quantity).transpose()?,
-            priority_fees: Some(priority_fees),
+            priority_fees,
         })
     }
 }

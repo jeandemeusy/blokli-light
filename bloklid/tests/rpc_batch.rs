@@ -178,3 +178,26 @@ async fn block_fees_leave_blob_fields_empty_when_absent() -> anyhow::Result<()> 
     assert_eq!(fees[0].priority_fees, Some([1, 2, 3, 4, 5]));
     Ok(())
 }
+
+#[tokio::test]
+async fn block_fees_store_null_percentiles_for_an_empty_reward_row() -> anyhow::Result<()> {
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("POST", "/")
+        .match_body(Matcher::Regex(r"^\[".to_owned()))
+        .with_status(200)
+        .with_body(format!("[{}]", fee_block(1, 0x11, 0)))
+        .create_async()
+        .await;
+    server
+        .mock("POST", "/")
+        .match_body(Matcher::PartialJson(serde_json::json!({"method": "eth_feeHistory"})))
+        .with_status(200)
+        .with_body(r#"{"jsonrpc":"2.0","id":2,"result":{"oldestBlock":"0x7","reward":[[]]}}"#)
+        .create_async()
+        .await;
+    let rpc = RpcClient::new(&server.url())?;
+    let fees = rpc.block_fees(7, 7).await?;
+    assert_eq!(fees[0].priority_fees, None);
+    Ok(())
+}

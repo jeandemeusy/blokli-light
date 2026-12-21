@@ -8,7 +8,7 @@ use std::{
 
 use blokli_light::{
     database::{BlockFee, BlockHeader, Database, NewSource, RawLog, SourceKind},
-    fees::{FeeCollector, FeeConfig},
+    fees::{self, FeeCollector, FeeConfig},
     indexer::{BlockHeaderFiller, IndexerConfig, run_once},
     rpc::RpcClient,
 };
@@ -630,5 +630,76 @@ async fn fee_collector_follows_then_backfills_resumes_and_replaces_reorgs() -> a
         .await?;
     assert_eq!(replaced, 7);
     assert_eq!(collector.fill_once(&database, &rpc).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires BLOKLI_LIGHT_TEST_DATABASE_URL; run `just test-postgres`"]
+async fn fee_collector_halves_its_batch_when_fee_history_is_capped_and_never_fails() -> anyhow::Result<()> {
+    let database_url = test_database_url().ok_or_else(|| anyhow::anyhow!("test database URL is missing"))?;
+    let database = Database::connect(&database_url).await?;
+    database.migrate().await?;
+    let admin = PgPoolOptions::new().connect(&database_url).await?;
+    sqlx::query("TRUNCATE TABLE block_fee").execute(&admin).await?;
+
+    // The provider answers at most 40 blocks per eth_feeHistory call.
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("POST", "/")
+        .with_status(200)
+        .with_body_from_request(|request| {
+            let body: serde_json::Value = serde_json::from_slice(request.body().expect("request body")).expect("json");
+            let quantity = |value: &serde_json::Value| {
+                u64::from_str_radix(value.as_str().expect("quantity").trim_start_matches("0x"), 16).expect("hex")
+            };
+            let response = if let Some(calls) = body.as_array() {
+                serde_json::Value::Array(
+                    calls
+                        .iter()
+                        .map(|call| {
+                            json!({"jsonrpc": "2.0", "id": call["id"], "result": {
+                                "hash": format!("0x{}", hex::encode([1; 32])),
+                                "timestamp": "0x1", "baseFeePerGas": "0x7", "gasUsed": "0x1", "gasLimit": "0x2",
+                                "transactions": [],
+                            }})
+                        })
+                        .collect(),
+                )
+            } else if body["method"] == "eth_blockNumber" {
+                json!({"jsonrpc": "2.0", "id": body["id"], "result": "0x3e8"})
+            } else {
+                let (count, newest) = (quantity(&body["params"][0]), quantity(&body["params"][1]));
+                let count = count.min(40);
+                json!({"jsonrpc": "2.0", "id": body["id"], "result": {
+                    "oldestBlock": format!("0x{:x}", newest + 1 - count),
+                    "reward": (0..count).map(|_| Vec::<String>::new()).collect::<Vec<_>>(),
+                }})
+            };
+            serde_json::to_vec(&response).expect("response")
+        })
+        .create_async()
+        .await;
+    let rpc = RpcClient::new(&server.url())?;
+    let config = FeeConfig {
+        from_block: 0,
+        confirmations: 3,
+        poll_interval: Duration::from_millis(10),
+    };
+
+    // 100 and 50 are rejected as capped, then 25 blocks fit. Empty reward rows store NULL.
+    let mut collector = FeeCollector::seed(&database, config).await?;
+    assert_eq!(collector.fill_once(&database, &rpc).await?, 25);
+    let nulls: i64 = sqlx::query_scalar("SELECT count(*) FROM block_fee WHERE priority_fee_p50 IS NULL")
+        .fetch_one(&admin)
+        .await?;
+    assert_eq!(nulls, 25);
+
+    // An unreachable RPC is retried forever: `run` never returns.
+    let dead = RpcClient::new("http://127.0.0.1:1")?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), fees::run(&database, &dead, config))
+            .await
+            .is_err()
+    );
     Ok(())
 }
